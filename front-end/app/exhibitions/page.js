@@ -10,14 +10,20 @@ export const revalidate = 0;
 export default async function Exhibitions() {
   await connectDB();
 
-  const raw = await Exhibition.find({}).sort({ createdAt: -1 }).lean();
+  const raw = await Exhibition.find({}).select("-gallery").lean();
+
+  const sortedRaw = [...raw].sort((a, b) => {
+    const timeA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
+    const timeB = b.createdAt ? new Date(b.createdAt).getTime() : 0;
+    return timeB - timeA;
+  });
 
   const exhibitions = applyEffectiveStatus(
-    raw.map((item) => ({
+    sortedRaw.map((item) => ({
       ...item,
-      _id:       item._id.toString(),
-      createdAt: item.createdAt?.toString() ?? null,
-      updatedAt: item.updatedAt?.toString() ?? null,
+      _id: item._id.toString(),
+      createdAt: item.createdAt ? new Date(item.createdAt).toISOString() : null,
+      updatedAt: item.updatedAt ? new Date(item.updatedAt).toISOString() : null,
     }))
   );
 

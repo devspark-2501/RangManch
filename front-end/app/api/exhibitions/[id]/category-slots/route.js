@@ -3,7 +3,7 @@ import Booking from "@/models/Booking";
 import Exhibition from "@/models/Exhibition";
 
 // Statuses that count toward a category's capacity.
-const CAPACITY_STATUSES = ["Pending Payment Verification", "Confirmed"];
+const CAPACITY_STATUSES = ["Pending", "Confirmed"];
 
 // GET /api/exhibitions/[id]/category-slots
 // Returns how many bookings currently count toward capacity, per category,

@@ -2,12 +2,14 @@ import Razorpay from "razorpay";
 import { connectDB } from "@/lib/mongodb";
 import Exhibition from "@/models/Exhibition";
 import Booking from "@/models/Booking";
+import { getEffectiveStatus } from "@/lib/exhibitionStatus";
+import { calculateTotalAmount, normalizeExtraTableCount } from "@/lib/pricing";
 
 // Statuses that count toward a category's capacity
 const CAPACITY_STATUSES = ["Pending", "Confirmed"];
 
 const razorpay = new Razorpay({
-  key_id:     process.env.RAZORPAY_KEY_ID,
+  key_id: process.env.RAZORPAY_KEY_ID,
   key_secret: process.env.RAZORPAY_KEY_SECRET,
 });
 
@@ -17,8 +19,15 @@ export async function POST(req) {
 
     const body = await req.json();
     const {
-      exhibitionId, category, extraTableCount,
-      vendorName, businessName, mobile, email, products, social,
+      exhibitionId,
+      category,
+      extraTableCount,
+      vendorName,
+      businessName,
+      mobile,
+      email,
+      products,
+      social,
     } = body;
 
     // ── Validate ─────────────────────────────────────────────────────────
@@ -43,7 +52,7 @@ export async function POST(req) {
         { status: 404 }
       );
     }
-    if (exhibition.status !== "open") {
+    if (getEffectiveStatus(exhibition) !== "open") {
       return Response.json(
         { success: false, message: "This exhibition is not open for bookings." },
         { status: 400 }
@@ -62,15 +71,6 @@ export async function POST(req) {
     }
 
     // ── Pre-flight capacity check (UX only — NOT the enforcement gate) ───
-    //
-    // This check is intentionally non-atomic: it's a fast, user-friendly
-    // early exit so we don't charge someone for a full category. The real
-    // atomic enforcement happens inside a MongoDB transaction in
-    // /api/razorpay/verify-payment — that is the only check that matters
-    // for correctness. Do NOT add a transaction here; creating a Razorpay
-    // order does not write anything to our DB so there is nothing to roll
-    // back, and locking here would not prevent the race anyway.
-    //
     const existingCount = await Booking.countDocuments({
       exhibitionId: exhibition._id,
       category,
@@ -84,11 +84,10 @@ export async function POST(req) {
     }
 
     // ── Server-side pricing ──────────────────────────────────────────────
-    const rawCount        = Number(extraTableCount);
-    const safeCount       = Number.isFinite(rawCount) && rawCount >= 0 ? Math.floor(rawCount) : 0;
-    const entryCost       = exhibition.entryCost      ?? 0;
-    const extraTableCost  = exhibition.extraTableCost ?? 0;
-    const totalAmount     = entryCost + extraTableCost * safeCount;
+    const safeCount = normalizeExtraTableCount(extraTableCount);
+    const entryCost = Number(exhibition.entryCost) || 0;
+    const extraTableCost = Number(exhibition.extraTableCost) || 0;
+    const totalAmount = calculateTotalAmount(exhibition, safeCount);
 
     const amountInPaise = totalAmount * 100;
     if (amountInPaise < 100) {
@@ -100,28 +99,28 @@ export async function POST(req) {
 
     // ── Create Razorpay order ────────────────────────────────────────────
     const order = await razorpay.orders.create({
-      amount:   amountInPaise,
+      amount: amountInPaise,
       currency: "INR",
       notes: {
-        exhibitionId:    exhibition._id.toString(),
+        exhibitionId: exhibition._id.toString(),
         exhibitionTitle: exhibition.title,
         category,
         extraTableCount: String(safeCount),
-        vendorName:      vendorName   ?? "",
-        businessName:    businessName ?? "",
-        mobile:          mobile       ?? "",
-        email:           email        ?? "",
-        products:        (products ?? "").slice(0, 250),
-        social:          (social   ?? "").slice(0, 250),
+        vendorName: vendorName ?? "",
+        businessName: businessName ?? "",
+        mobile: mobile ?? "",
+        email: email ?? "",
+        products: (products ?? "").slice(0, 250),
+        social: (social ?? "").slice(0, 250),
       },
     });
 
     return Response.json({
-      success:         true,
-      orderId:         order.id,
-      amount:          totalAmount,
-      amountPaise:     amountInPaise,
-      currency:        "INR",
+      success: true,
+      orderId: order.id,
+      amount: totalAmount,
+      amountPaise: amountInPaise,
+      currency: "INR",
       entryCost,
       extraTableCost,
       extraTableCount: safeCount,

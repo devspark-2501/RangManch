@@ -15,42 +15,43 @@ import {
   FaLock,
 } from "react-icons/fa";
 import { getEffectiveStatus } from "@/lib/exhibitionStatus";
+import { calculateTotalAmount, normalizeExtraTableCount } from "@/lib/pricing";
 
 function BookStallContent() {
   const searchParams = useSearchParams();
-  const eventParam   = searchParams.get("event");
+  const eventParam = searchParams.get("event");
 
   // ── Exhibition state ─────────────────────────────────────────────────
-  const [openExhibitions, setOpenExhibitions]       = useState([]);
+  const [openExhibitions, setOpenExhibitions] = useState([]);
   const [selectedExhibition, setSelectedExhibition] = useState(null);
   const [loadingExhibitions, setLoadingExhibitions] = useState(true);
 
   // ── Category slot state ───────────────────────────────────────────────
-  const [categorySlots, setCategorySlots]               = useState({});
+  const [categorySlots, setCategorySlots] = useState({});
   const [loadingCategorySlots, setLoadingCategorySlots] = useState(false);
 
   // ── Form state ───────────────────────────────────────────────────────
   const [form, setForm] = useState({
-    vendorName:      "",
-    businessName:    "",
-    mobile:          "",
-    email:           "",
-    category:        "",
-    products:        "",
-    social:          "",
+    vendorName: "",
+    businessName: "",
+    mobile: "",
+    email: "",
+    category: "",
+    products: "",
+    social: "",
     extraTableCount: 0,
-    terms:           false,
+    terms: false,
   });
 
   const [showSuccess, setShowSuccess] = useState(false);
-  const [loading, setLoading]         = useState(false);
-  const [rzpLoaded, setRzpLoaded]     = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [rzpLoaded, setRzpLoaded] = useState(false);
 
   // ── Derived pricing ──────────────────────────────────────────────────
-  const entryCost      = selectedExhibition?.entryCost      ?? 0;
+  const entryCost = selectedExhibition?.entryCost ?? 0;
   const extraTableCost = selectedExhibition?.extraTableCost ?? 0;
-  const safeCount      = Math.max(0, Number(form.extraTableCount) || 0);
-  const totalAmount    = entryCost + extraTableCost * safeCount;
+  const safeCount = normalizeExtraTableCount(form.extraTableCount);
+  const totalAmount = calculateTotalAmount(selectedExhibition, safeCount);
 
   const categoryLimits = selectedExhibition?.categoryLimits ?? [];
 
@@ -59,7 +60,7 @@ function BookStallContent() {
     const fetchExhibitions = async () => {
       setLoadingExhibitions(true);
       try {
-        const res  = await fetch("/api/exhibitions", { cache: "no-store" });
+        const res = await fetch("/api/exhibitions", { cache: "no-store" });
         const data = await res.json();
         const open = (Array.isArray(data) ? data : []).filter(
           (ex) => getEffectiveStatus(ex) === "open"
@@ -95,7 +96,7 @@ function BookStallContent() {
     const fetchSlots = async () => {
       setLoadingCategorySlots(true);
       try {
-        const res  = await fetch(
+        const res = await fetch(
           `/api/exhibitions/${selectedExhibition._id}/category-slots`,
           { cache: "no-store" }
         );
@@ -120,7 +121,7 @@ function BookStallContent() {
   };
 
   const handleExhibitionSelect = (e) => {
-    const id  = e.target.value;
+    const id = e.target.value;
     const exh = openExhibitions.find((ex) => ex._id === id) ?? null;
     setSelectedExhibition(exh);
     setForm((prev) => ({ ...prev, extraTableCount: 0, category: "" }));
@@ -149,7 +150,6 @@ function BookStallContent() {
       return;
     }
 
-    // Client-side capacity guard (server rechecks before booking)
     const selectedCategoryDef = categoryLimits.find((c) => c.category === form.category);
     if (selectedCategoryDef) {
       const remaining = getRemainingSlots(selectedCategoryDef.category, selectedCategoryDef.maxSlots);
@@ -167,82 +167,79 @@ function BookStallContent() {
     try {
       setLoading(true);
 
-      // ── Step 1: Create Razorpay order on server ───────────────────────
       const orderRes = await fetch("/api/razorpay/create-order", {
-        method:  "POST",
+        method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          exhibitionId:    selectedExhibition._id,
-          category:        form.category,
+          exhibitionId: selectedExhibition._id,
+          category: form.category,
           extraTableCount: form.extraTableCount,
-          // Included so the Razorpay order's notes carry enough context
-          // for the webhook to build a Booking independently if it
-          // processes the payment before /verify-payment does.
-          vendorName:      form.vendorName,
-          businessName:    form.businessName,
-          mobile:          form.mobile,
-          email:           form.email,
-          products:        form.products,
-          social:          form.social,
+          vendorName: form.vendorName,
+          businessName: form.businessName,
+          mobile: form.mobile,
+          email: form.email,
+          products: form.products,
+          social: form.social,
         }),
       });
       const orderData = await orderRes.json();
       if (!orderRes.ok) throw new Error(orderData.message);
 
-      // ── Step 2: Open Razorpay checkout ───────────────────────────────
       await new Promise((resolve, reject) => {
         const options = {
-          key:         process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID,
-          amount:      orderData.amountPaise,
-          currency:    "INR",
-          name:        "Rang Manch Exhibition",
+          key: process.env.NEXT_PUBLIC_RAZORPAY_KEY_ID,
+          amount: orderData.amountPaise,
+          currency: "INR",
+          name: "Rang Manch Exhibition",
           description: `Stall Booking — ${selectedExhibition.title}`,
-          order_id:    orderData.orderId,
+          order_id: orderData.orderId,
           prefill: {
-            name:    form.vendorName,
-            email:   form.email,
+            name: form.vendorName,
+            email: form.email,
             contact: form.mobile,
           },
           theme: { color: "#ec4899" },
 
           handler: async (response) => {
-            // ── Step 3: Verify payment + create booking on server ───────
             try {
               const verifyRes = await fetch("/api/razorpay/verify-payment", {
-                method:  "POST",
+                method: "POST",
                 headers: { "Content-Type": "application/json" },
                 body: JSON.stringify({
-                  razorpayOrderId:   response.razorpay_order_id,
+                  razorpayOrderId: response.razorpay_order_id,
                   razorpayPaymentId: response.razorpay_payment_id,
                   razorpaySignature: response.razorpay_signature,
-                  // Vendor info
-                  vendorName:      form.vendorName,
-                  businessName:    form.businessName,
-                  mobile:          form.mobile,
-                  email:           form.email,
-                  category:        form.category,
-                  products:        form.products,
-                  social:          form.social,
-                  terms:           form.terms,
+                  vendorName: form.vendorName,
+                  businessName: form.businessName,
+                  mobile: form.mobile,
+                  email: form.email,
+                  category: form.category,
+                  products: form.products,
+                  social: form.social,
+                  terms: form.terms,
                   extraTableCount: form.extraTableCount,
-                  // Exhibition
                   exhibitionId: selectedExhibition._id,
                 }),
               });
               const verifyData = await verifyRes.json();
               if (!verifyRes.ok) throw new Error(verifyData.message);
 
-              // ── Success ──────────────────────────────────────────────
               setShowSuccess(true);
               setForm({
-                vendorName: "", businessName: "", mobile: "", email: "",
-                category: "", products: "", social: "", extraTableCount: 0, terms: false,
+                vendorName: "",
+                businessName: "",
+                mobile: "",
+                email: "",
+                category: "",
+                products: "",
+                social: "",
+                extraTableCount: 0,
+                terms: false,
               });
 
-              // Refresh slot counts
               if (selectedExhibition?._id) {
                 try {
-                  const sRes  = await fetch(`/api/exhibitions/${selectedExhibition._id}/category-slots`, { cache: "no-store" });
+                  const sRes = await fetch(`/api/exhibitions/${selectedExhibition._id}/category-slots`, { cache: "no-store" });
                   const sData = await sRes.json();
                   setCategorySlots(sData && typeof sData === "object" ? sData : {});
                 } catch { /* non-fatal */ }
@@ -256,7 +253,6 @@ function BookStallContent() {
 
           modal: {
             ondismiss: () => {
-              // User closed checkout without paying
               reject(new Error("DISMISSED"));
             },
           },
@@ -280,10 +276,8 @@ function BookStallContent() {
 
   const closeSuccess = () => setShowSuccess(false);
 
-  // ═══════════════════════════════════════════════════════════════════════
   return (
     <>
-      {/* Razorpay checkout.js — loaded once, non-blocking */}
       <Script
         src="https://checkout.razorpay.com/v1/checkout.js"
         strategy="lazyOnload"
@@ -510,7 +504,7 @@ function BookStallContent() {
                           <option value="">Select Category</option>
                           {categoryLimits.map((cat) => {
                             const remaining = getRemainingSlots(cat.category, cat.maxSlots);
-                            const isFull    = remaining <= 0;
+                            const isFull = remaining <= 0;
                             return (
                               <option key={cat.category} value={cat.category} disabled={isFull}>
                                 {isFull
@@ -526,7 +520,7 @@ function BookStallContent() {
                         <div className="mt-3 flex flex-wrap gap-2">
                           {categoryLimits.map((cat) => {
                             const remaining = getRemainingSlots(cat.category, cat.maxSlots);
-                            const isFull    = remaining <= 0;
+                            const isFull = remaining <= 0;
                             return (
                               <span
                                 key={cat.category}
@@ -608,7 +602,6 @@ function BookStallContent() {
                     )}
                   </button>
 
-                  {/* Helper hints */}
                   {!selectedExhibition && !loadingExhibitions && openExhibitions.length > 0 && (
                     <p className="text-center text-xs text-gray-400 mt-3">
                       Please select an exhibition above to continue.
@@ -620,7 +613,6 @@ function BookStallContent() {
                     </p>
                   )}
 
-                  {/* Razorpay trust badge */}
                   <div className="mt-5 flex items-center justify-center gap-2 text-xs text-gray-400">
                     <FaLock className="text-green-400" />
                     Secured by Razorpay · 100% safe & encrypted

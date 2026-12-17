@@ -4,6 +4,7 @@ import { connectDB } from "@/lib/mongodb";
 import Exhibition from "@/models/Exhibition";
 import Booking from "@/models/Booking";
 import Payment from "@/models/Payment";
+import { calculateTotalAmount, normalizeExtraTableCount } from "@/lib/pricing";
 
 // Statuses that count toward a category's capacity
 const CAPACITY_STATUSES = ["Pending", "Confirmed"];
@@ -72,10 +73,17 @@ export async function POST(req) {
           { status: 200 }
         );
       }
-      // Payment exists but no booking yet — fall through, unique index protects us
+      return Response.json(
+        {
+          success: false,
+          message: `Payment received (Ref: ${razorpayPaymentId}), but no stall slot was available. Please contact support for a refund.`,
+          payment: existingPayment,
+        },
+        { status: 409 }
+      );
     }
 
-    // ── Fetch exhibition (outside transaction — read-only, no race risk) ─
+    // ── Fetch exhibition ─────────────────────────────────────────────────
     const exhibition = await Exhibition.findById(exhibitionId).lean();
     if (!exhibition) {
       return Response.json(
@@ -95,36 +103,19 @@ export async function POST(req) {
     }
 
     // ── Server-side pricing ──────────────────────────────────────────────
-    const rawCount       = Number(extraTableCount);
-    const safeCount      = Number.isFinite(rawCount) && rawCount >= 0 ? Math.floor(rawCount) : 0;
-    const entryCost      = exhibition.entryCost      ?? 0;
-    const extraTableCost = exhibition.extraTableCost ?? 0;
-    const totalAmount    = entryCost + extraTableCost * safeCount;
+    const safeCount = normalizeExtraTableCount(extraTableCount);
+    const entryCost = Number(exhibition.entryCost) || 0;
+    const extraTableCost = Number(exhibition.extraTableCost) || 0;
+    const totalAmount = calculateTotalAmount(exhibition, safeCount);
 
-    // ── Atomic capacity check + booking creation (transaction) ───────────
-    //
-    // ROOT CAUSE OF THE BUG:
-    //   Without a transaction, two simultaneous requests both run
-    //   countDocuments, both see count < maxSlots, both pass, both write —
-    //   resulting in more bookings than the limit allows.
-    //
-    // FIX:
-    //   Wrapping countDocuments + Booking.create inside a transaction means
-    //   MongoDB holds a document-level write lock for that category/exhibition
-    //   combination. The second request's countDocuments will block (or see
-    //   the first write) and correctly hit the limit.
-    //
-    // REQUIREMENT: MongoDB replica set (Atlas always qualifies; local dev
-    //   needs --replSet or use mongodb-memory-server with replSet option).
-    //
     const session = await mongoose.startSession();
 
     try {
       let booking;
       let payment;
+      let fullAfterPayment = false;
 
       await session.withTransaction(async () => {
-        // ── Capacity check — runs inside the transaction ─────────────────
         const existingCount = await Booking.countDocuments({
           exhibitionId: exhibition._id,
           category,
@@ -132,17 +123,28 @@ export async function POST(req) {
         }).session(session);
 
         if (existingCount >= categoryDef.maxSlots) {
-          // Abort the transaction — no booking, no payment written
-          throw Object.assign(
-            new Error(
-              `This category is full. Please contact us for a refund. Reference: ${razorpayPaymentId}`
-            ),
-            { isFull: true }
+          fullAfterPayment = true;
+          const [unallocatedPayment] = await Payment.create(
+            [
+              {
+                bookingId: null,
+                exhibitionId: exhibition._id,
+                vendorName,
+                email,
+                mobile,
+                amount: totalAmount,
+                razorpayOrderId,
+                razorpayPaymentId,
+                razorpaySignature,
+                paymentStatus: "Paid",
+              },
+            ],
+            { session }
           );
+          payment = unallocatedPayment;
+          return;
         }
 
-        // ── Create Booking ───────────────────────────────────────────────
-        // create() with a session requires array syntax
         const [newBooking] = await Booking.create(
           [
             {
@@ -151,37 +153,36 @@ export async function POST(req) {
               mobile,
               email,
               category,
-              products:           products   ?? "",
-              social:             social     ?? "",
-              terms:              terms      ?? false,
-              status:             "Confirmed",
-              exhibitionId:       exhibition._id,
-              exhibitionTitle:    exhibition.title,
-              exhibitionDate:     exhibition.date     ?? "",
+              products: products ?? "",
+              social: social ?? "",
+              terms: terms ?? false,
+              status: "Confirmed",
+              exhibitionId: exhibition._id,
+              exhibitionTitle: exhibition.title,
+              exhibitionDate: exhibition.date ?? "",
               exhibitionLocation: exhibition.location ?? "",
               entryCost,
               extraTableCost,
-              extraTableCount:    safeCount,
+              extraTableCount: safeCount,
               totalAmount,
             },
           ],
           { session }
         );
 
-        // ── Create Payment ───────────────────────────────────────────────
         const [newPayment] = await Payment.create(
           [
             {
-              bookingId:         newBooking._id,
-              exhibitionId:      exhibition._id,
+              bookingId: newBooking._id,
+              exhibitionId: exhibition._id,
               vendorName,
               email,
               mobile,
-              amount:            totalAmount,
+              amount: totalAmount,
               razorpayOrderId,
               razorpayPaymentId,
               razorpaySignature,
-              paymentStatus:     "Paid",
+              paymentStatus: "Paid",
             },
           ],
           { session }
@@ -191,29 +192,42 @@ export async function POST(req) {
         payment = newPayment;
       });
 
+      if (fullAfterPayment) {
+        return Response.json(
+          {
+            success: false,
+            message: `This category is full. Your payment was recorded for refund processing. Reference: ${razorpayPaymentId}`,
+            payment,
+          },
+          { status: 409 }
+        );
+      }
+
       return Response.json(
         { success: true, booking, payment },
         { status: 201 }
       );
     } catch (err) {
-      // ── Category full (thrown inside transaction) ────────────────────
-      if (err.isFull) {
-        return Response.json(
-          { success: false, message: err.message },
-          { status: 400 }
-        );
-      }
-
-      // ── Webhook beat us to it (duplicate key on razorpayOrderId) ─────
       if (err.code === 11000) {
         const winningPayment = await Payment.findOne({ razorpayOrderId });
         const winningBooking = winningPayment?.bookingId
           ? await Booking.findById(winningPayment.bookingId).lean()
           : null;
 
+        if (winningBooking) {
+          return Response.json(
+            { success: true, booking: winningBooking, payment: winningPayment, alreadyProcessed: true },
+            { status: 200 }
+          );
+        }
+
         return Response.json(
-          { success: true, booking: winningBooking, payment: winningPayment, alreadyProcessed: true },
-          { status: 200 }
+          {
+            success: false,
+            message: `This category is full. Your payment was recorded for refund processing. Reference: ${razorpayPaymentId}`,
+            payment: winningPayment,
+          },
+          { status: 409 }
         );
       }
 

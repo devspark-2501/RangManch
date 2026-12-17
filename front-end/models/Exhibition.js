@@ -63,6 +63,17 @@ const ExhibitionSchema = new mongoose.Schema(
       default: 0,
     },
 
+    // Optional 2-table combo offer. Defaults keep old exhibitions unchanged.
+    twoTableComboEnabled: {
+      type: Boolean,
+      default: false,
+    },
+
+    twoTableComboPrice: {
+      type: Number,
+      default: 0,
+    },
+
     status: {
       type: String,
       enum: ["open", "coming-soon", "expired"],
@@ -75,8 +86,6 @@ const ExhibitionSchema = new mongoose.Schema(
     },
 
     // Per-exhibition vendor categories and their stall slot limits.
-    // Replaces the old hardcoded category dropdown — admin defines
-    // categories and capacity individually for each exhibition.
     categoryLimits: {
       type: [CategoryLimitSchema],
       default: [],
@@ -86,6 +95,8 @@ const ExhibitionSchema = new mongoose.Schema(
     timestamps: true,
   }
 );
+
+ExhibitionSchema.index({ createdAt: -1 });
 
 export default mongoose.models.Exhibition ||
   mongoose.model("Exhibition", ExhibitionSchema);
